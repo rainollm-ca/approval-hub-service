@@ -8,6 +8,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     APPROVAL_HUB_BASE_URL=https://approvals.rainomotion.com
 
 WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
 COPY scripts/approval-hub/approval_hub.py /app/scripts/approval-hub/approval_hub.py
 COPY projects/approval-hub-service/approval_hub_service.py /app/projects/approval-hub-service/approval_hub_service.py
 
