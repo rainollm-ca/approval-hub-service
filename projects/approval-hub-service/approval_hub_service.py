@@ -96,10 +96,12 @@ def make_handler(
     base_url: str = DEFAULT_BASE_URL,
     notify_url: str | None = None,
     notify_token: str | None = None,
+    api_token: str | None = None,
 ):
     class ApprovalHubHandler(BaseHTTPRequestHandler):
         server_version = 'ApprovalHub/1.0'
         hub = ApprovalHub(store_path=store_path, secret=secret, base_url=base_url)
+        protected_api_token = api_token if api_token is not None else os.environ.get('APPROVAL_HUB_API_TOKEN')
 
         def log_message(self, fmt: str, *args: Any) -> None:  # pragma: no cover - keep container logs quiet
             if os.environ.get('APPROVAL_HUB_ACCESS_LOG'):
@@ -111,6 +113,16 @@ def make_handler(
                 _json_response(self, 200, {'ok': True, 'service': 'approval-hub'})
                 return
             parts = [urllib.parse.unquote(part) for part in parsed.path.strip('/').split('/')]
+            if len(parts) == 3 and parts[0] == 'api' and parts[1] == 'approvals':
+                if not self._require_api_token():
+                    return
+                try:
+                    record = self.hub.get(parts[2])
+                except KeyError as exc:
+                    _json_response(self, 404, {'ok': False, 'error': str(exc)})
+                    return
+                _json_response(self, 200, {'ok': True, 'approval': record})
+                return
             if len(parts) == 3 and parts[0] == 'a':
                 approval_id, action = parts[1], parts[2]
                 token = urllib.parse.parse_qs(parsed.query).get('token', [''])[0]
@@ -120,17 +132,52 @@ def make_handler(
 
         def do_POST(self) -> None:  # noqa: N802 - stdlib hook
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path != '/api/approvals':
+            parts = [urllib.parse.unquote(part) for part in parsed.path.strip('/').split('/')]
+            if parsed.path == '/api/approvals':
+                try:
+                    data = _read_json(self)
+                    record = self.hub.create(**_approval_payload(data))
+                    links = self.hub.links(record['id'])
+                except (json.JSONDecodeError, ValueError) as exc:
+                    _json_response(self, 400, {'ok': False, 'error': str(exc)})
+                    return
+                _json_response(self, 201, {'ok': True, 'approval': record, 'links': links})
+                return
+            if len(parts) == 4 and parts[0] == 'api' and parts[1] == 'approvals' and parts[3] == 'mark':
+                if not self._require_api_token():
+                    return
+                try:
+                    data = _read_json(self)
+                    event = data.get('event')
+                    if event not in ('posted', 'failed'):
+                        raise ValueError('event must be posted or failed')
+                    record = self.hub.mark(
+                        parts[2],
+                        event,
+                        actor=data.get('actor') or 'raino-local-publisher',
+                        comment=data.get('comment'),
+                    )
+                except (json.JSONDecodeError, ValueError) as exc:
+                    _json_response(self, 400, {'ok': False, 'error': str(exc)})
+                    return
+                except KeyError as exc:
+                    _json_response(self, 404, {'ok': False, 'error': str(exc)})
+                    return
+                _json_response(self, 200, {'ok': True, 'approval': record})
+                return
+            else:
                 _json_response(self, 404, {'ok': False, 'error': 'not found'})
                 return
-            try:
-                data = _read_json(self)
-                record = self.hub.create(**_approval_payload(data))
-                links = self.hub.links(record['id'])
-            except (json.JSONDecodeError, ValueError) as exc:
-                _json_response(self, 400, {'ok': False, 'error': str(exc)})
-                return
-            _json_response(self, 201, {'ok': True, 'approval': record, 'links': links})
+
+        def _require_api_token(self) -> bool:
+            if not self.protected_api_token:
+                _json_response(self, 503, {'ok': False, 'error': 'APPROVAL_HUB_API_TOKEN is not configured'})
+                return False
+            expected = f'Bearer {self.protected_api_token}'
+            if self.headers.get('Authorization') != expected:
+                _json_response(self, 401, {'ok': False, 'error': 'unauthorized'})
+                return False
+            return True
 
         def _handle_decision(self, approval_id: str, action: str, token: str) -> None:
             try:
@@ -162,6 +209,7 @@ def main() -> int:
         base_url=os.environ.get('APPROVAL_HUB_BASE_URL', DEFAULT_BASE_URL),
         notify_url=os.environ.get('APPROVAL_HUB_NOTIFY_URL'),
         notify_token=os.environ.get('APPROVAL_HUB_NOTIFY_TOKEN'),
+        api_token=os.environ.get('APPROVAL_HUB_API_TOKEN'),
     )
     server = ThreadingHTTPServer((DEFAULT_HOST, DEFAULT_PORT), handler)
     print(f'approval-hub listening on {DEFAULT_HOST}:{DEFAULT_PORT}', flush=True)

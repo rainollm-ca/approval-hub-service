@@ -288,14 +288,26 @@ def remote_create(api_url: str, args: argparse.Namespace) -> dict[str, Any]:
         'metadata': json.loads(args.metadata_json),
     }
     endpoint = api_url.rstrip('/') + '/api/approvals'
+    body = json.dumps(payload, ensure_ascii=False)
     req = urllib.request.Request(
         endpoint,
-        data=json.dumps(payload, ensure_ascii=False).encode(),
+        data=body.encode(),
         method='POST',
-        headers={'Content-Type': 'application/json'},
+        headers={'Content-Type': 'application/json', 'User-Agent': 'curl/8 approval-hub-cli'},
     )
-    with urllib.request.urlopen(req, timeout=30) as response:
-        return json.loads(response.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            return json.loads(response.read().decode())
+    except Exception:
+        proc = subprocess.run(
+            ['curl', '-fsS', '-H', 'Content-Type: application/json', '--data-binary', '@-', endpoint],
+            input=body,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        return json.loads(proc.stdout)
 
 
 def build_parser() -> argparse.ArgumentParser:
